@@ -357,5 +357,23 @@ mod tests {
         assert!(deposit_amount(&tx, &meta("255", Address::default()), &custody, memo).is_err());
         assert!(deposit_amount(&tx, &meta("100", MINT), &custody, memo).is_err());
         assert!(deposit_amount(&tx, &meta("99", MINT), &custody, memo).is_err());
+
+        let mut missing = meta("255", MINT);
+        missing.pre_token_balances = OptionSerializer::None;
+        assert!(deposit_amount(&tx, &missing, &custody, memo).is_err());
+
+        let mut duplicate = meta("255", MINT);
+        let OptionSerializer::Some(balances) = &mut duplicate.post_token_balances else {
+            panic!("test transaction must contain balances");
+        };
+        balances.push(balances[0].clone());
+        assert!(deposit_amount(&tx, &duplicate, &custody, memo).is_err());
+
+        let mut wrong_program = meta("255", MINT);
+        let OptionSerializer::Some(balances) = &mut wrong_program.post_token_balances else {
+            panic!("test transaction must contain balances");
+        };
+        balances[0].program_id = OptionSerializer::Some(system_program::ID.to_string());
+        assert!(deposit_amount(&tx, &wrong_program, &custody, memo).is_err());
     }
 }

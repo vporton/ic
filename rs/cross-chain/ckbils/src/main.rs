@@ -193,6 +193,10 @@ async fn mint(
         .update_call(config.ledger, "icrc1_transfer", (args,), 0)
         .await
         .map_err(|err| err.to_string())?;
+    interpret_mint(result)
+}
+
+fn interpret_mint(result: Result<Nat, TransferError>) -> Result<Nat, String> {
     match result {
         Ok(block)
         | Err(TransferError::Duplicate {
@@ -205,6 +209,14 @@ async fn mint(
 #[ic_cdk::update]
 async fn credit_deposit(signature: String, owner: Principal) -> Result<Nat, String> {
     operator()?;
+    credit_deposit_with(&CanisterBridge, signature, owner).await
+}
+
+async fn credit_deposit_with(
+    bridge: &impl Bridge,
+    signature: String,
+    owner: Principal,
+) -> Result<Nat, String> {
     if owner == Principal::anonymous() {
         return Err("Invalid ICP recipient".into());
     }
@@ -214,19 +226,14 @@ async fn credit_deposit(signature: String, owner: Principal) -> Result<Nat, Stri
     let _lock = scopeguard::guard((), |_| DEPOSIT_BUSY.with(|busy| busy.set(false)));
     let signature: Signature = signature.parse().map_err(|_| "Invalid Solana signature")?;
     let key = signature.as_ref();
-    let config = checked_config().await?;
     let mut deposit: Deposit = match read(&DEPOSITS, key) {
         Some(record) => record,
         None => {
-            let wallet = solana::wallet(&config).await?;
-            let (tx, meta) = solana::finalized(&config, signature)
-                .await?
-                .ok_or("Deposit transaction is not finalized")?;
-            let amount = solana::deposit_amount(&tx, &meta, &wallet, &solana::deposit_memo(owner))?;
+            let amount = bridge.deposit_amount(signature, owner).await?;
             let record = Deposit {
                 owner,
                 amount,
-                created_at: ic_cdk::api::time(),
+                created_at: bridge.time(),
                 block: None,
             };
             write(&DEPOSITS, key, &record);
@@ -241,7 +248,9 @@ async fn credit_deposit(signature: String, owner: Principal) -> Result<Nat, Stri
     }
     let mut memo = vec![0];
     memo.extend_from_slice(&key[..31]);
-    let block = mint(&config, owner, deposit.amount, deposit.created_at, memo).await?;
+    let block = bridge
+        .mint(owner, deposit.amount, deposit.created_at, memo)
+        .await?;
     deposit.block = Some(block.clone());
     write(&DEPOSITS, key, &deposit);
     Ok(block)
@@ -250,8 +259,17 @@ async fn credit_deposit(signature: String, owner: Principal) -> Result<Nat, Stri
 #[ic_cdk::update]
 fn request_withdrawal(recipient: String, amount: u64) -> Result<u64, String> {
     let owner = caller()?;
+    enqueue_withdrawal(owner, recipient, amount, config().min_withdrawal)
+}
+
+fn enqueue_withdrawal(
+    owner: Principal,
+    recipient: String,
+    amount: u64,
+    minimum: u64,
+) -> Result<u64, String> {
     let address: Address = recipient.parse().map_err(|_| "Invalid Solana wallet")?;
-    if !address.is_on_curve() || address == Address::default() || amount < config().min_withdrawal {
+    if !address.is_on_curve() || address == Address::default() || amount < minimum {
         return Err("Invalid Solana wallet or withdrawal amount".into());
     }
     let id = read::<u64>(&SETTINGS, COUNTER_KEY)
@@ -293,6 +311,10 @@ async fn burn(
         .update_call(config.ledger, "icrc2_transfer_from", (args,), 0)
         .await
         .map_err(|err| err.to_string())?;
+    interpret_burn(result)
+}
+
+fn interpret_burn(result: Result<Nat, TransferFromError>) -> Result<Result<(), String>, String> {
     match result {
         Ok(_) | Err(TransferFromError::Duplicate { .. }) => Ok(Ok(())),
         Err(
@@ -308,16 +330,19 @@ async fn burn(
 #[ic_cdk::update]
 async fn advance_withdrawal(id: u64) -> Result<Progress, String> {
     operator()?;
+    advance_withdrawal_with(&CanisterBridge, id).await
+}
+
+async fn advance_withdrawal_with(bridge: &impl Bridge, id: u64) -> Result<Progress, String> {
     if WITHDRAWAL_BUSY.with(|busy| busy.replace(true)) {
         return Err("A withdrawal is being processed".into());
     }
     let _lock = scopeguard::guard((), |_| WITHDRAWAL_BUSY.with(|busy| busy.set(false)));
     let key = id.to_be_bytes();
     let mut request: Withdrawal = read(&WITHDRAWALS, &key).ok_or("Unknown withdrawal")?;
-    let config = checked_config().await?;
     request.progress = match &request.progress {
         Progress::Requested => {
-            let custody = solana::wallet(&config).await?;
+            let custody = bridge.wallet().await?;
             let recipient: Address = request.recipient.parse().map_err(|_| "Invalid recipient")?;
             if recipient == custody || recipient == solana::token_account(&custody) {
                 Progress::Rejected {
@@ -329,26 +354,26 @@ async fn advance_withdrawal(id: u64) -> Result<Progress, String> {
                 }
                 write(&SETTINGS, ACTIVE_KEY, &id);
                 Progress::Burning {
-                    created_at: ic_cdk::api::time(),
+                    created_at: bridge.time(),
                 }
             }
         }
-        Progress::Burning { created_at } => match burn(&config, id, &request, *created_at).await? {
+        Progress::Burning { created_at } => match bridge.burn(id, &request, *created_at).await? {
             Ok(()) => Progress::PreparingPayout,
             Err(reason) => Progress::Rejected { reason },
         },
         Progress::PreparingPayout => {
-            let custody = solana::wallet(&config).await?;
+            let custody = bridge.wallet().await?;
             let recipient = request.recipient.parse().map_err(|_| "Invalid recipient")?;
             let previous_nonce: Option<Vec<u8>> = read(&SETTINGS, LAST_NONCE_KEY);
-            let tx = solana::sign_payout(
-                &config,
-                custody,
-                recipient,
-                request.amount,
-                previous_nonce.as_deref(),
-            )
-            .await?;
+            let tx = bridge
+                .sign_payout(
+                    custody,
+                    recipient,
+                    request.amount,
+                    previous_nonce.as_deref(),
+                )
+                .await?;
             Progress::Paying {
                 transaction: bincode::serialize(&tx).map_err(|err| err.to_string())?,
             }
@@ -357,24 +382,24 @@ async fn advance_withdrawal(id: u64) -> Result<Progress, String> {
             let tx: Transaction =
                 bincode::deserialize(transaction).map_err(|err| err.to_string())?;
             let signature = tx.signatures[0];
-            match solana::finalized(&config, signature).await? {
+            match bridge.payout_succeeded(signature).await? {
                 None => {
-                    solana::broadcast(&config, tx).await;
+                    bridge.broadcast(tx).await;
                     return Ok(request.progress);
                 }
-                Some((_, meta)) => {
+                Some(succeeded) => {
                     write(
                         &SETTINGS,
                         LAST_NONCE_KEY,
                         &tx.message.recent_blockhash.as_ref().to_vec(),
                     );
-                    if meta.err.is_none() && meta.status.is_ok() {
+                    if succeeded {
                         Progress::Paid {
                             signature: signature.to_string(),
                         }
                     } else {
                         Progress::Refunding {
-                            created_at: ic_cdk::api::time(),
+                            created_at: bridge.time(),
                         }
                     }
                 }
@@ -383,7 +408,9 @@ async fn advance_withdrawal(id: u64) -> Result<Progress, String> {
         Progress::Refunding { created_at } => {
             let mut memo = vec![1];
             memo.extend_from_slice(&key);
-            let block = mint(&config, request.owner, request.amount, *created_at, memo).await?;
+            let block = bridge
+                .mint(request.owner, request.amount, *created_at, memo)
+                .await?;
             Progress::Refunded { block }
         }
         Progress::Paid { .. } | Progress::Refunded { .. } | Progress::Rejected { .. } => {
@@ -400,6 +427,97 @@ async fn advance_withdrawal(id: u64) -> Result<Progress, String> {
     }
     Ok(request.progress)
 }
+
+trait Bridge {
+    fn time(&self) -> u64;
+    async fn wallet(&self) -> Result<Address, String>;
+    async fn deposit_amount(&self, signature: Signature, owner: Principal) -> Result<u64, String>;
+    async fn mint(
+        &self,
+        owner: Principal,
+        amount: u64,
+        created_at: u64,
+        memo: Vec<u8>,
+    ) -> Result<Nat, String>;
+    async fn burn(
+        &self,
+        id: u64,
+        request: &Withdrawal,
+        created_at: u64,
+    ) -> Result<Result<(), String>, String>;
+    async fn sign_payout(
+        &self,
+        custody: Address,
+        recipient: Address,
+        amount: u64,
+        previous_nonce: Option<&[u8]>,
+    ) -> Result<Transaction, String>;
+    async fn payout_succeeded(&self, signature: Signature) -> Result<Option<bool>, String>;
+    async fn broadcast(&self, transaction: Transaction);
+}
+
+struct CanisterBridge;
+
+impl Bridge for CanisterBridge {
+    fn time(&self) -> u64 {
+        ic_cdk::api::time()
+    }
+
+    async fn wallet(&self) -> Result<Address, String> {
+        solana::wallet(&config()).await
+    }
+
+    async fn deposit_amount(&self, signature: Signature, owner: Principal) -> Result<u64, String> {
+        let config = config();
+        let wallet = solana::wallet(&config).await?;
+        let (tx, meta) = solana::finalized(&config, signature)
+            .await?
+            .ok_or("Deposit transaction is not finalized")?;
+        solana::deposit_amount(&tx, &meta, &wallet, &solana::deposit_memo(owner))
+    }
+
+    async fn mint(
+        &self,
+        owner: Principal,
+        amount: u64,
+        created_at: u64,
+        memo: Vec<u8>,
+    ) -> Result<Nat, String> {
+        mint(&checked_config().await?, owner, amount, created_at, memo).await
+    }
+
+    async fn burn(
+        &self,
+        id: u64,
+        request: &Withdrawal,
+        created_at: u64,
+    ) -> Result<Result<(), String>, String> {
+        burn(&checked_config().await?, id, request, created_at).await
+    }
+
+    async fn sign_payout(
+        &self,
+        custody: Address,
+        recipient: Address,
+        amount: u64,
+        previous_nonce: Option<&[u8]>,
+    ) -> Result<Transaction, String> {
+        solana::sign_payout(&config(), custody, recipient, amount, previous_nonce).await
+    }
+
+    async fn payout_succeeded(&self, signature: Signature) -> Result<Option<bool>, String> {
+        Ok(solana::finalized(&config(), signature)
+            .await?
+            .map(|(_, meta)| meta.err.is_none() && meta.status.is_ok()))
+    }
+
+    async fn broadcast(&self, transaction: Transaction) {
+        solana::broadcast(&config(), transaction).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 ic_cdk::export_candid!();
 
