@@ -1,0 +1,40 @@
+type Config = record {
+  min_withdrawal : nat64;
+  nonce_account : text;
+  sol_rpc : principal;
+  ledger : principal;
+  key_name : text;
+};
+type DepositInstructions = record {
+  memo : text;
+  mint : text;
+  token_account : text;
+  wallet : text;
+};
+type Progress = variant {
+  Refunding : record { created_at : nat64 };
+  Paying : record { transaction : blob };
+  Refunded : record { block : nat };
+  Paid : record { signature : text };
+  Burning : record { created_at : nat64 };
+  Rejected : record { reason : text };
+  Requested;
+  PreparingPayout;
+};
+type Result = variant { Ok : Progress; Err : text };
+type Result_1 = variant { Ok : nat; Err : text };
+type Result_2 = variant { Ok : DepositInstructions; Err : text };
+type Result_3 = variant { Ok : nat64; Err : text };
+type Withdrawal = record {
+  owner : principal;
+  recipient : text;
+  progress : Progress;
+  amount : nat64;
+};
+service : (Config) -> {
+  advance_withdrawal : (nat64) -> (Result);
+  credit_deposit : (text, principal) -> (Result_1);
+  deposit_instructions : (principal) -> (Result_2);
+  request_withdrawal : (text, nat64) -> (Result_3);
+  withdrawal_status : (nat64) -> (opt Withdrawal) query;
+}
